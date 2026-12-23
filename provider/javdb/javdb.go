@@ -7,7 +7,6 @@ import (
 	"path"
 	"strings"
 
-	// "github.com/PuerkitoBio/goquery"
 	"github.com/gocolly/colly/v2"
 	"golang.org/x/text/language"
 
@@ -47,13 +46,13 @@ func New() *JavDB {
 		Scraper: scraper.NewDefaultScraper(
 			Name, baseURL, Priority,
 			language.Japanese,
-			// JavDB 经常有 302/域名跳转，若需跟跳可移除 WithDisableRedirects()
 			scraper.WithHeaders(map[string]string{
 				"Referer": entryURL,
 			}),
 			scraper.WithCookies(baseURL, []*http.Cookie{
 				{Name: "over18", Value: "1"},
-			})),
+			}),
+		),
 	}
 }
 
@@ -65,22 +64,44 @@ func (db *JavDB) NormalizeMovieKeyword(keyword string) string {
 	return strings.ToUpper(strings.TrimSpace(keyword))
 }
 
-func (db *JavDB) GetMovieInfoByID(id string) (info *model.MovieInfo, err error) {
-	return db.GetMovieInfoByURL(fmt.Sprintf(movieURL, strings.TrimSpace(id)))
-}
-
 func (db *JavDB) ParseMovieIDFromURL(rawURL string) (string, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil {
 		return "", err
 	}
-	return db.NormalizeMovieID(path.Base(u.Path)), nil
+	return strings.TrimSpace(path.Base(u.Path)), nil
+}
+
+func (db *JavDB) GetMovieInfoByID(id string) (info *model.MovieInfo, err error) {
+	id = strings.TrimSpace(id)
+	candidates := []string{id}
+	if lower := strings.ToLower(id); lower != id {
+		candidates = append(candidates, lower)
+	}
+	if upper := strings.ToUpper(id); upper != id && upper != strings.ToLower(id) {
+		candidates = append(candidates, upper)
+	}
+
+	var lastErr error
+	for _, cand := range candidates {
+		info, err = db.GetMovieInfoByURL(fmt.Sprintf(movieURL, cand))
+		if err == nil && info != nil && strings.TrimSpace(info.Title) != "" {
+			return info, nil
+		}
+		if err != nil {
+			lastErr = err
+		}
+	}
+	if lastErr != nil {
+		return nil, lastErr
+	}
+	return info, err
 }
 
 func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err error) {
 	id, err := db.ParseMovieIDFromURL(rawURL)
 	if err != nil {
-		return
+		return nil, err
 	}
 
 	info = &model.MovieInfo{
@@ -93,6 +114,28 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 	}
 
 	c := db.ClonedCollector()
+
+	c.OnRequest(func(r *colly.Request) {
+		if r.Headers.Get("Cookie") == "" {
+			r.Headers.Set("Cookie", "over18=1")
+		}
+		if r.Headers.Get("Referer") == "" {
+			r.Headers.Set("Referer", entryURL)
+		}
+	})
+
+	var fetchErr error
+	c.OnError(func(r *colly.Response, e error) {
+		status := 0
+		reqURL := rawURL
+		if r != nil {
+			status = r.StatusCode
+			if r.Request != nil && r.Request.URL != nil {
+				reqURL = r.Request.URL.String()
+			}
+		}
+		fetchErr = fmt.Errorf("javdb fetch failed url=%s status=%d: %w", reqURL, status, e)
+	})
 
 	// 标题与封面
 	c.OnHTML(`h2.title > strong`, func(e *colly.HTMLElement) {
@@ -144,8 +187,16 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 		}
 	})
 
-	err = c.Visit(info.Homepage)
-	return
+	if err = c.Visit(info.Homepage); err != nil {
+		return nil, err
+	}
+	if fetchErr != nil {
+		return nil, fetchErr
+	}
+	if strings.TrimSpace(info.Title) == "" {
+		return nil, fmt.Errorf("javdb empty title for %s", info.Homepage)
+	}
+	return info, nil
 }
 
 func (db *JavDB) SearchMovie(keyword string) (results []*model.MovieSearchResult, err error) {
@@ -172,8 +223,10 @@ func (db *JavDB) SearchMovie(keyword string) (results []*model.MovieSearchResult
 	})
 
 	q := url.QueryEscape(strings.TrimSpace(keyword))
-	err = c.Visit(fmt.Sprintf(searchURL, q))
-	return
+	if err = c.Visit(fmt.Sprintf(searchURL, q)); err != nil {
+		return nil, err
+	}
+	return results, nil
 }
 
 func init() {
