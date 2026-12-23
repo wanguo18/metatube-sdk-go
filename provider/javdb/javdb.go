@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync"
 
 	"github.com/gocolly/colly/v2"
 	"golang.org/x/text/language"
@@ -39,6 +40,9 @@ const (
 type JavDB struct {
 	*fetch.Fetcher
 	*scraper.Scraper
+
+	mu        sync.RWMutex
+	idCaseMap map[string]string
 }
 
 func New() *JavDB {
@@ -54,7 +58,32 @@ func New() *JavDB {
 				{Name: "over18", Value: "1"},
 			}),
 		),
+		idCaseMap: make(map[string]string),
 	}
+}
+
+func (db *JavDB) rememberIDCase(rawID string) {
+	rawID = strings.TrimSpace(rawID)
+	if rawID == "" {
+		return
+	}
+	db.mu.Lock()
+	db.idCaseMap[strings.ToUpper(rawID)] = rawID
+	db.mu.Unlock()
+}
+
+func (db *JavDB) lookupIDCase(id string) string {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return ""
+	}
+	db.mu.RLock()
+	mapped, ok := db.idCaseMap[strings.ToUpper(id)]
+	db.mu.RUnlock()
+	if ok && mapped != "" {
+		return mapped
+	}
+	return id
 }
 
 func (db *JavDB) NormalizeMovieID(id string) string {
@@ -75,13 +104,26 @@ func (db *JavDB) ParseMovieIDFromURL(rawURL string) (string, error) {
 
 func (db *JavDB) GetMovieInfoByID(id string) (info *model.MovieInfo, err error) {
 	id = strings.TrimSpace(id)
-	candidates := []string{id}
-	if lower := strings.ToLower(id); lower != id {
-		candidates = append(candidates, lower)
+	mapped := db.lookupIDCase(id)
+
+	candidates := make([]string, 0, 4)
+	appendUnique := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			return
+		}
+		for _, existing := range candidates {
+			if existing == v {
+				return
+			}
+		}
+		candidates = append(candidates, v)
 	}
-	if upper := strings.ToUpper(id); upper != id && upper != strings.ToLower(id) {
-		candidates = append(candidates, upper)
-	}
+
+	appendUnique(mapped)
+	appendUnique(id)
+	appendUnique(strings.ToLower(id))
+	appendUnique(strings.ToUpper(id))
 
 	var lastErr error
 	for _, cand := range candidates {
@@ -89,6 +131,7 @@ func (db *JavDB) GetMovieInfoByID(id string) (info *model.MovieInfo, err error) 
 		log.Printf("[JAVDB] try id=%s url=%s", cand, targetURL)
 		info, err = db.GetMovieInfoByURL(targetURL)
 		if err == nil && info != nil && strings.TrimSpace(info.Title) != "" {
+			db.rememberIDCase(cand)
 			return info, nil
 		}
 		if err != nil {
@@ -107,6 +150,7 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 	if err != nil {
 		return nil, err
 	}
+	db.rememberIDCase(id)
 
 	info = &model.MovieInfo{
 		ID:            id,
@@ -217,6 +261,7 @@ func (db *JavDB) SearchMovie(keyword string) (results []*model.MovieSearchResult
 	c.OnXML(`//div[contains(@class,"movie-list")]/div[@class="item"]/a[@class="box"]`, func(e *colly.XMLElement) {
 		homepage := e.Request.AbsoluteURL(e.Attr("href"))
 		id, _ := db.ParseMovieIDFromURL(homepage)
+		db.rememberIDCase(id)
 		thumb := e.Request.AbsoluteURL(e.ChildAttr(`.//div[contains(@class,"cover")]/img`, "src"))
 		numberText := strings.TrimSpace(e.ChildText(`.//div[@class="video-title"]/strong`))
 		titleText := strings.TrimSpace(e.ChildText(`.//div[@class="video-title"]`))
