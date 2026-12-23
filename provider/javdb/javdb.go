@@ -7,6 +7,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/PuerkitoBio/goquery"
 	"github.com/gocolly/colly/v2"
 	"golang.org/x/text/language"
 
@@ -58,6 +59,10 @@ func New() *JavDB {
 
 func (db *JavDB) NormalizeMovieID(id string) string {
 	return strings.ToUpper(strings.TrimSpace(id))
+}
+
+func (db *JavDB) NormalizeMovieKeyword(keyword string) string {
+	return strings.ToUpper(strings.TrimSpace(keyword))
 }
 
 func (db *JavDB) GetMovieInfoByID(id string) (info *model.MovieInfo, err error) {
@@ -118,14 +123,14 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 		case strings.Contains(label, "系列") || strings.Contains(label, "シリーズ"):
 			info.Series = val
 		case strings.Contains(label, "類別") || strings.Contains(label, "ジャンル"):
-			e.ForEach(`.//a`, func(_ int, el *colly.XMLElement) {
-				if g := strings.TrimSpace(el.Text); g != "" {
+			e.DOM.Find("a").Each(func(_ int, s *goquery.Selection) {
+				if g := strings.TrimSpace(s.Text()); g != "" {
 					info.Genres = append(info.Genres, g)
 				}
 			})
 		case strings.Contains(label, "演員") || strings.Contains(label, "出演"):
-			e.ForEach(`.//a`, func(_ int, el *colly.XMLElement) {
-				if a := strings.TrimSpace(el.Text); a != "" {
+			e.DOM.Find("a").Each(func(_ int, s *goquery.Selection) {
+				if a := strings.TrimSpace(s.Text()); a != "" {
 					info.Actors = append(info.Actors, a)
 				}
 			})
