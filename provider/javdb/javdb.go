@@ -191,9 +191,23 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 		log.Printf("[JAVDB] %v", fetchErr)
 	})
 
-	// 标题与封面
+	// 标题与封面（优先 current-title，再回退 h2.title 去番号 / strong）
+	var rawH2Title, strongText string
+	c.OnHTML(`h2.title`, func(e *colly.HTMLElement) {
+		rawH2Title = strings.TrimSpace(e.Text)
+		strongText = strings.TrimSpace(e.ChildText(`strong`))
+	})
+	c.OnHTML(`h2.title > span.current-title`, func(e *colly.HTMLElement) {
+		if t := strings.TrimSpace(e.Text); t != "" {
+			info.Title = t
+		}
+	})
 	c.OnHTML(`h2.title > strong`, func(e *colly.HTMLElement) {
-		info.Title = strings.TrimSpace(e.Text)
+		if info.Title == "" {
+			if t := strings.TrimSpace(e.Text); t != "" {
+				info.Title = t
+			}
+		}
 	})
 	c.OnHTML(`img.video-cover`, func(e *colly.HTMLElement) {
 		info.CoverURL = e.Request.AbsoluteURL(e.Attr("src"))
@@ -248,6 +262,21 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 	if fetchErr != nil {
 		return nil, fetchErr
 	}
+
+	if strings.TrimSpace(info.Title) == "" {
+		t := strings.TrimSpace(strings.TrimPrefix(rawH2Title, strongText))
+		if t == "" {
+			t = strongText
+		}
+		info.Title = t
+	}
+	if strings.TrimSpace(info.Number) == "" && strongText != "" {
+		info.Number = db.NormalizeMovieID(strongText)
+	}
+
+	log.Printf("[JAVDB] parsed id=%q number=%q title=%q date=%v cover=%q actors=%d",
+		info.ID, info.Number, info.Title, info.ReleaseDate, info.CoverURL, len(info.Actors))
+
 	if strings.TrimSpace(info.Title) == "" {
 		log.Printf("[JAVDB] empty title url=%s cover=%q actors=%d", info.Homepage, info.CoverURL, len(info.Actors))
 		return nil, fmt.Errorf("javdb empty title for %s", info.Homepage)
