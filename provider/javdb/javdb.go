@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -36,6 +37,8 @@ const (
 	movieURL  = "https://javdb.com/v/%s"
 	searchURL = "https://javdb.com/search?q=%s&f=all"
 )
+
+var numberPrefixRe = regexp.MustCompile(`^[A-Za-z]{2,10}[-_ ]?\d+`)
 
 type JavDB struct {
 	*fetch.Fetcher
@@ -102,6 +105,38 @@ func (db *JavDB) ParseMovieIDFromURL(rawURL string) (string, error) {
 	return strings.TrimSpace(path.Base(u.Path)), nil
 }
 
+func splitNumberAndTitle(raw string) (number, title string) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", ""
+	}
+	if m := numberPrefixRe.FindString(raw); m != "" {
+		number = strings.ToUpper(strings.TrimSpace(m))
+		title = strings.TrimSpace(strings.TrimPrefix(raw, m))
+		return number, title
+	}
+	parts := strings.SplitN(raw, " ", 2)
+	if len(parts) == 2 {
+		return strings.ToUpper(strings.TrimSpace(parts[0])), strings.TrimSpace(parts[1])
+	}
+	return "", raw
+}
+
+func isValidPreviewURL(raw string) bool {
+	if raw == "" {
+		return false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	p := strings.ToLower(u.Path)
+	if strings.Contains(p, "/login") || strings.Contains(p, "/signup") {
+		return false
+	}
+	return strings.HasSuffix(p, ".jpg") || strings.HasSuffix(p, ".jpeg") || strings.HasSuffix(p, ".png") || strings.HasSuffix(p, ".webp")
+}
+
 func (db *JavDB) GetMovieInfoByID(id string) (info *model.MovieInfo, err error) {
 	id = strings.TrimSpace(id)
 	mapped := db.lookupIDCase(id)
@@ -128,7 +163,6 @@ func (db *JavDB) GetMovieInfoByID(id string) (info *model.MovieInfo, err error) 
 	var lastErr error
 	for _, cand := range candidates {
 		targetURL := fmt.Sprintf(movieURL, cand)
-		log.Printf("[JAVDB] try id=%s url=%s", cand, targetURL)
 		info, err = db.GetMovieInfoByURL(targetURL)
 		if err == nil && info != nil && strings.TrimSpace(info.Title) != "" {
 			db.rememberIDCase(cand)
@@ -136,7 +170,6 @@ func (db *JavDB) GetMovieInfoByID(id string) (info *model.MovieInfo, err error) 
 		}
 		if err != nil {
 			lastErr = err
-			log.Printf("[JAVDB] candidate failed cand=%s err=%v", cand, err)
 		}
 	}
 	if lastErr != nil {
@@ -170,11 +203,6 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 		if r.Headers.Get("Referer") == "" {
 			r.Headers.Set("Referer", entryURL)
 		}
-		log.Printf("[JAVDB] request url=%s cookie=%q", r.URL.String(), r.Headers.Get("Cookie"))
-	})
-
-	c.OnResponse(func(r *colly.Response) {
-		log.Printf("[JAVDB] response url=%s status=%d bytes=%d", r.Request.URL.String(), r.StatusCode, len(r.Body))
 	})
 
 	var fetchErr error
@@ -191,94 +219,140 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 		log.Printf("[JAVDB] %v", fetchErr)
 	})
 
-	// 标题与封面（优先 current-title，再回退 h2.title 去番号 / strong）
-	var rawH2Title, strongText string
-	c.OnHTML(`h2.title`, func(e *colly.HTMLElement) {
-		rawH2Title = strings.TrimSpace(e.Text)
-		strongText = strings.TrimSpace(e.ChildText(`strong`))
+	var strongRaw, currentTitle, originTitle string
+	c.OnHTML(`h2.title strong`, func(e *colly.HTMLElement) {
+		if strongRaw == "" {
+			strongRaw = strings.TrimSpace(e.Text)
+		}
 	})
-	c.OnHTML(`h2.title > span.current-title`, func(e *colly.HTMLElement) {
+	c.OnHTML(`h2.title .current-title`, func(e *colly.HTMLElement) {
 		if t := strings.TrimSpace(e.Text); t != "" {
-			info.Title = t
+			currentTitle = t
 		}
 	})
-	c.OnHTML(`h2.title > strong`, func(e *colly.HTMLElement) {
-		if info.Title == "" {
-			if t := strings.TrimSpace(e.Text); t != "" {
-				info.Title = t
-			}
-		}
-	})
-	c.OnHTML(`img.video-cover`, func(e *colly.HTMLElement) {
-		info.CoverURL = e.Request.AbsoluteURL(e.Attr("src"))
-		if info.ThumbURL == "" {
-			info.ThumbURL = info.CoverURL
+	c.OnHTML(`h2.title .origin-title`, func(e *colly.HTMLElement) {
+		if t := strings.TrimSpace(e.Text); t != "" {
+			originTitle = t
 		}
 	})
 
-	// 面板字段（番号/日期/时长/片商/导演/系列/类别/演员）
-	c.OnHTML(`div.movie-panel-info > div.panel-block`, func(e *colly.HTMLElement) {
+	c.OnHTML(`img.video-cover`, func(e *colly.HTMLElement) {
+		src := e.Request.AbsoluteURL(e.Attr("src"))
+		if isValidPreviewURL(src) {
+			info.CoverURL = src
+			if info.ThumbURL == "" {
+				info.ThumbURL = src
+			}
+		}
+	})
+
+	c.OnHTML(`div.movie-panel-info .panel-block`, func(e *colly.HTMLElement) {
 		label := strings.TrimSpace(e.ChildText(`strong`))
-		val := strings.TrimSpace(e.ChildText(`span.value`))
+		val := strings.TrimSpace(e.ChildText(`.value`))
+		if val == "" {
+			// 兜底：去掉 label 文本后的剩余内容
+			full := strings.TrimSpace(e.Text)
+			val = strings.TrimSpace(strings.TrimPrefix(full, label))
+		}
+
+		links := make([]string, 0)
+		e.ForEach(`a`, func(_ int, el *colly.HTMLElement) {
+			txt := strings.TrimSpace(el.Text)
+			if txt != "" && !strings.Contains(txt, "复制") && !strings.Contains(strings.ToLower(txt), "copy") {
+				links = append(links, txt)
+			}
+		})
+
 		switch {
 		case strings.Contains(label, "番號") || strings.Contains(label, "品番"):
-			info.Number = db.NormalizeMovieID(val)
+			if num, _ := splitNumberAndTitle(val); num != "" {
+				info.Number = num
+			} else if val != "" {
+				info.Number = db.NormalizeMovieID(val)
+			}
 		case strings.Contains(label, "日期") || strings.Contains(label, "発売日"):
 			info.ReleaseDate = parser.ParseDate(val)
 		case strings.Contains(label, "時長") || strings.Contains(label, "収録時間"):
 			info.Runtime = parser.ParseRuntime(val)
 		case strings.Contains(label, "片商") || strings.Contains(label, "メーカー"):
-			info.Maker = val
+			if len(links) > 0 {
+				info.Maker = links[0]
+			} else {
+				info.Maker = val
+			}
+		case strings.Contains(label, "發行") || strings.Contains(label, "レーベル"):
+			if len(links) > 0 {
+				info.Label = links[0]
+			} else {
+				info.Label = val
+			}
 		case strings.Contains(label, "導演") || strings.Contains(label, "監督"):
-			info.Director = val
+			if len(links) > 0 {
+				info.Director = links[0]
+			} else {
+				info.Director = val
+			}
 		case strings.Contains(label, "系列") || strings.Contains(label, "シリーズ"):
-			info.Series = val
+			if len(links) > 0 {
+				info.Series = links[0]
+			} else {
+				info.Series = val
+			}
 		case strings.Contains(label, "類別") || strings.Contains(label, "ジャンル"):
-			e.ForEach(`a`, func(_ int, el *colly.HTMLElement) {
-				if g := strings.TrimSpace(el.Text); g != "" {
-					info.Genres = append(info.Genres, g)
-				}
-			})
+			if len(links) > 0 {
+				info.Genres = append(info.Genres, links...)
+			}
 		case strings.Contains(label, "演員") || strings.Contains(label, "出演"):
-			e.ForEach(`a`, func(_ int, el *colly.HTMLElement) {
-				if a := strings.TrimSpace(el.Text); a != "" {
-					info.Actors = append(info.Actors, a)
-				}
-			})
+			if len(links) > 0 {
+				info.Actors = append(info.Actors, links...)
+			}
 		}
 	})
 
-	// 预览图
-	c.OnHTML(`div.preview-images > a`, func(e *colly.HTMLElement) {
-		if href := e.Request.AbsoluteURL(e.Attr("href")); href != "" {
-			info.PreviewImages = append(info.PreviewImages, href)
+	seenPreview := make(map[string]struct{})
+	addPreview := func(raw string) {
+		if !isValidPreviewURL(raw) {
+			return
+		}
+		if _, ok := seenPreview[raw]; ok {
+			return
+		}
+		seenPreview[raw] = struct{}{}
+		info.PreviewImages = append(info.PreviewImages, raw)
+	}
+
+	c.OnHTML(`div.preview-images a[href], div.preview-images img[data-src], div.preview-images img[src]`, func(e *colly.HTMLElement) {
+		for _, attr := range []string{"href", "data-src", "src"} {
+			if v := strings.TrimSpace(e.Attr(attr)); v != "" {
+				addPreview(e.Request.AbsoluteURL(v))
+			}
 		}
 	})
 
 	if err = c.Visit(info.Homepage); err != nil {
-		log.Printf("[JAVDB] visit err url=%s err=%v", info.Homepage, err)
 		return nil, err
 	}
 	if fetchErr != nil {
 		return nil, fetchErr
 	}
 
-	if strings.TrimSpace(info.Title) == "" {
-		t := strings.TrimSpace(strings.TrimPrefix(rawH2Title, strongText))
-		if t == "" {
-			t = strongText
-		}
-		info.Title = t
-	}
-	if strings.TrimSpace(info.Number) == "" && strongText != "" {
-		info.Number = db.NormalizeMovieID(strongText)
+	parsedNum, parsedTitle := splitNumberAndTitle(strongRaw)
+	if info.Number == "" && parsedNum != "" {
+		info.Number = parsedNum
 	}
 
-	log.Printf("[JAVDB] parsed id=%q number=%q title=%q date=%v cover=%q actors=%d",
-		info.ID, info.Number, info.Title, info.ReleaseDate, info.CoverURL, len(info.Actors))
+	switch {
+	case currentTitle != "":
+		info.Title = currentTitle
+	case parsedTitle != "":
+		info.Title = parsedTitle
+	case originTitle != "":
+		info.Title = originTitle
+	default:
+		info.Title = strongRaw
+	}
 
 	if strings.TrimSpace(info.Title) == "" {
-		log.Printf("[JAVDB] empty title url=%s cover=%q actors=%d", info.Homepage, info.CoverURL, len(info.Actors))
 		return nil, fmt.Errorf("javdb empty title for %s", info.Homepage)
 	}
 	return info, nil
