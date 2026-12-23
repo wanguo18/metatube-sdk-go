@@ -2,6 +2,7 @@ package javdb
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"path"
@@ -84,12 +85,15 @@ func (db *JavDB) GetMovieInfoByID(id string) (info *model.MovieInfo, err error) 
 
 	var lastErr error
 	for _, cand := range candidates {
-		info, err = db.GetMovieInfoByURL(fmt.Sprintf(movieURL, cand))
+		targetURL := fmt.Sprintf(movieURL, cand)
+		log.Printf("[JAVDB] try id=%s url=%s", cand, targetURL)
+		info, err = db.GetMovieInfoByURL(targetURL)
 		if err == nil && info != nil && strings.TrimSpace(info.Title) != "" {
 			return info, nil
 		}
 		if err != nil {
 			lastErr = err
+			log.Printf("[JAVDB] candidate failed cand=%s err=%v", cand, err)
 		}
 	}
 	if lastErr != nil {
@@ -122,6 +126,11 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 		if r.Headers.Get("Referer") == "" {
 			r.Headers.Set("Referer", entryURL)
 		}
+		log.Printf("[JAVDB] request url=%s cookie=%q", r.URL.String(), r.Headers.Get("Cookie"))
+	})
+
+	c.OnResponse(func(r *colly.Response) {
+		log.Printf("[JAVDB] response url=%s status=%d bytes=%d", r.Request.URL.String(), r.StatusCode, len(r.Body))
 	})
 
 	var fetchErr error
@@ -135,6 +144,7 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 			}
 		}
 		fetchErr = fmt.Errorf("javdb fetch failed url=%s status=%d: %w", reqURL, status, e)
+		log.Printf("[JAVDB] %v", fetchErr)
 	})
 
 	// 标题与封面
@@ -188,12 +198,14 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 	})
 
 	if err = c.Visit(info.Homepage); err != nil {
+		log.Printf("[JAVDB] visit err url=%s err=%v", info.Homepage, err)
 		return nil, err
 	}
 	if fetchErr != nil {
 		return nil, fetchErr
 	}
 	if strings.TrimSpace(info.Title) == "" {
+		log.Printf("[JAVDB] empty title url=%s cover=%q actors=%d", info.Homepage, info.CoverURL, len(info.Actors))
 		return nil, fmt.Errorf("javdb empty title for %s", info.Homepage)
 	}
 	return info, nil
