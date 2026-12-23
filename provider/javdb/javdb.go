@@ -94,11 +94,11 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 
 	c := db.ClonedCollector()
 
-	// 标题与封面：按实际抓到的 JavDB 详情页 DOM 调整
-	c.OnXML(`//h2[contains(@class,"title")]/strong`, func(e *colly.XMLElement) {
+	// 标题与封面
+	c.OnHTML(`h2.title > strong`, func(e *colly.HTMLElement) {
 		info.Title = strings.TrimSpace(e.Text)
 	})
-	c.OnXML(`//img[contains(@class,"video-cover")]`, func(e *colly.XMLElement) {
+	c.OnHTML(`img.video-cover`, func(e *colly.HTMLElement) {
 		info.CoverURL = e.Request.AbsoluteURL(e.Attr("src"))
 		if info.ThumbURL == "" {
 			info.ThumbURL = info.CoverURL
@@ -106,9 +106,9 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 	})
 
 	// 面板字段（番号/日期/时长/片商/导演/系列/类别/演员）
-	c.OnXML(`//div[contains(@class,"movie-panel-info")]/div[@class="panel-block"]`, func(e *colly.XMLElement) {
-		label := strings.TrimSpace(e.ChildText(`.//strong`))
-		val := strings.TrimSpace(e.ChildText(`.//span[@class="value"]`))
+	c.OnHTML(`div.movie-panel-info > div.panel-block`, func(e *colly.HTMLElement) {
+		label := strings.TrimSpace(e.ChildText(`strong`))
+		val := strings.TrimSpace(e.ChildText(`span.value`))
 		switch {
 		case strings.Contains(label, "番號") || strings.Contains(label, "品番"):
 			info.Number = db.NormalizeMovieID(val)
@@ -123,14 +123,14 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 		case strings.Contains(label, "系列") || strings.Contains(label, "シリーズ"):
 			info.Series = val
 		case strings.Contains(label, "類別") || strings.Contains(label, "ジャンル"):
-			e.DOM.Find("a").Each(func(_ int, s *goquery.Selection) {
-				if g := strings.TrimSpace(s.Text()); g != "" {
+			e.ForEach(`a`, func(_ int, el *colly.HTMLElement) {
+				if g := strings.TrimSpace(el.Text); g != "" {
 					info.Genres = append(info.Genres, g)
 				}
 			})
 		case strings.Contains(label, "演員") || strings.Contains(label, "出演"):
-			e.DOM.Find("a").Each(func(_ int, s *goquery.Selection) {
-				if a := strings.TrimSpace(s.Text()); a != "" {
+			e.ForEach(`a`, func(_ int, el *colly.HTMLElement) {
+				if a := strings.TrimSpace(el.Text); a != "" {
 					info.Actors = append(info.Actors, a)
 				}
 			})
@@ -138,7 +138,7 @@ func (db *JavDB) GetMovieInfoByURL(rawURL string) (info *model.MovieInfo, err er
 	})
 
 	// 预览图
-	c.OnXML(`//div[@class="preview-images"]/a`, func(e *colly.XMLElement) {
+	c.OnHTML(`div.preview-images > a`, func(e *colly.HTMLElement) {
 		if href := e.Request.AbsoluteURL(e.Attr("href")); href != "" {
 			info.PreviewImages = append(info.PreviewImages, href)
 		}
