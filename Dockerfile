@@ -6,9 +6,10 @@ WORKDIR /src
 
 COPY . /src
 
-ARG TARGETOS TARGETARCH
+ARG TARGETOS TARGETARCH TARGETVARIANT
 RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
+    GOARM=$([ "$TARGETARCH" = "arm" ] && echo "${TARGETVARIANT#v}" || echo "") \
     GOOS=$TARGETOS GOARCH=$TARGETARCH make server
 
 FROM alpine:latest
